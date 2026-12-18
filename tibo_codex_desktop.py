@@ -22,6 +22,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import messagebox, ttk
 import tkinter as tk
+from urllib.parse import urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,17 @@ import requests
 APP_NAME = "Tibo Codex Watch"
 X_USER = "thsottiaux"
 DEFAULT_RSS = "https://rsshub.app/twitter/user/thsottiaux"
+PUBLIC_RSSHUB_HOSTS = [
+    "rsshub.app",
+    "rsshub.rssforever.com",
+    "hub.slarker.me",
+    "rsshub.pseudoyu.com",
+    "rsshub.rss.tips",
+    "rsshub.ktachibana.party",
+    "rsshub.woodland.cafe",
+    "rss.owo.nz",
+]
+LAST_RSS_SOURCE = ""
 TZ = ZoneInfo("Asia/Shanghai")
 CHECK_INTERVAL_MINUTES = 60
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -249,36 +261,67 @@ def parse_feed(xml_text: str):
     return dated + undated
 
 
+def rss_candidate_urls(feed_url):
+    """Use the configured RSSHub endpoint first, then documented public instances."""
+    parts = urlsplit(feed_url)
+    candidates = [feed_url]
+    if parts.scheme != "https" or not parts.path.startswith("/twitter/user/"):
+        return candidates
+    current_host = (parts.hostname or "").lower()
+    if current_host not in PUBLIC_RSSHUB_HOSTS:
+        return candidates
+    for host in PUBLIC_RSSHUB_HOSTS:
+        if host == current_host:
+            continue
+        candidates.append(urlunsplit((parts.scheme, host, parts.path, parts.query, "")))
+    return candidates
+
+
 def fetch_rss(cfg):
+    global LAST_RSS_SOURCE
     feed_url = cfg.get("rss_url", DEFAULT_RSS).strip()
     if not feed_url.startswith("https://"):
         raise RuntimeError("RSS 订阅地址必须以 https:// 开头。")
 
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TiboCodexWatch/2.1",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TiboCodexWatch/2.2",
         "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
     }
-    last_error = None
-    for attempt in range(3):
+    failures = []
+    for candidate in rss_candidate_urls(feed_url):
+        host = urlsplit(candidate).hostname or candidate
         try:
-            response = requests.get(feed_url, headers=headers, timeout=30)
-            if response.status_code in (429, 500, 502, 503, 504):
-                raise RuntimeError(f"RSS 服务暂时不可用：HTTP {response.status_code}")
+            response = requests.get(candidate, headers=headers, timeout=18)
             if not response.ok:
-                raise RuntimeError(f"RSS 获取失败：HTTP {response.status_code}")
+                failures.append(f"{host}: HTTP {response.status_code}")
+                logger.warning("RSS instance %s returned HTTP %s", host, response.status_code)
+                continue
             try:
                 items = parse_feed(response.text)
-            except ET.ParseError as exc:
-                raise RuntimeError("RSS 返回内容无法解析，可能是 RSSHub 返回了验证页面或服务异常。") from exc
+            except ET.ParseError:
+                failures.append(f"{host}: 返回内容不是有效 RSS/XML")
+                logger.warning("RSS instance %s returned non-XML content", host)
+                continue
             if not items:
-                raise RuntimeError("RSS 返回成功，但没有解析到博文。")
+                failures.append(f"{host}: RSS 中没有可解析博文")
+                logger.warning("RSS instance %s returned an empty feed", host)
+                continue
+
+            LAST_RSS_SOURCE = candidate
+            if candidate != feed_url:
+                logger.warning("Primary RSS instance failed; using fallback %s", host)
             return items
-        except (requests.RequestException, RuntimeError) as exc:
-            last_error = exc
-            logger.warning("RSS request attempt %s/3 failed: %s", attempt + 1, exc)
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"连续 3 次获取 RSS 失败：{last_error}")
+
+        except requests.RequestException as exc:
+            failures.append(f"{host}: {type(exc).__name__}")
+            logger.warning("RSS instance %s request failed: %s", host, exc)
+
+    summary = "；".join(failures)
+    raise RuntimeError(
+        "所有公共 RSSHub 实例均未能获取 Tibo 时间线。"
+        "这可能是 RSSHub 的 X 路由暂时不可用或被 X 限制。"
+        f"各实例结果：{summary}"
+    )
 
 
 def classify(text: str):
