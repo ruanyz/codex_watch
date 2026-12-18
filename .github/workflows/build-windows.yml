@@ -30,7 +30,8 @@ jobs:
       - name: Build EXE
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name TiboCodexWatch --collect-all requests --collect-all certifi --collect-all tzdata tibo_codex_desktop.py
+          python -m py_compile tibo_codex_desktop.py
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name TiboCodexWatch --collect-all requests --collect-all certifi --collect-all tzdata --collect-all playwright --collect-all pyee --collect-all greenlet tibo_codex_desktop.py
           if (-not (Test-Path 'dist/TiboCodexWatch.exe')) {
             throw 'TiboCodexWatch.exe was not generated'
           }
