@@ -1,29 +1,38 @@
-# Tibo Codex Watch (Windows)
+# Tibo Codex Watch — Hourly Public RSS Edition
 
-Windows desktop monitor for public X account @thsottiaux. It checks at 09:00 and 18:00 Asia/Shanghai by default and sends new Codex reset signals to a Feishu custom bot.
+Windows desktop monitor for public posts from X account @thsottiaux. This build uses a free public RSS feed and does **not** call the X Developer API. No X login, Bearer Token, or X API credits are required.
+
+## Monitoring schedule
+- Performs one check shortly after the application starts.
+- Then checks every 60 minutes while the application is running.
+- Time display and logs use Asia/Shanghai (Beijing time).
+- The application must be running; Windows sleep/hibernation pauses checks until the PC wakes.
+- Optional Windows logon autostart is supported.
+
+## Public RSS limitations
+Default feed: https://rsshub.app/twitter/user/thsottiaux
+
+The public, unauthenticated feed only exposes a limited slice of posts visible to logged-out visitors. It commonly contains around five recent original posts, but the exact number and availability are not guaranteed. Replies and reposts may be omitted. If more posts are published than the feed retains between hourly checks, older posts may be missed. RSSHub and X page changes, rate limits, or service outages can also affect availability.
 
 ## Features
-- Configure X API Bearer Token, Feishu webhook, and optional signing secret in the GUI.
-- Manual check and Feishu test buttons.
-- Optional Windows logon autostart.
-- Closing the window minimizes it; use the Exit button to stop monitoring.
-- Sensitive credentials are protected at rest with Windows DPAPI.
-- State and logs are stored in %APPDATA%\TiboCodexWatch.
+- No X Developer API credentials or paid API credits.
+- Configure RSS URL, Feishu webhook, and optional Feishu signing secret.
+- Test RSS, test Feishu, and manually check now.
+- Detect Codex reset / banked reset signals and send Feishu alerts.
+- Deduplicate previously seen RSS entry IDs.
+- Retry transient RSS failures up to three times.
+- Closing the window minimizes it; use Exit to stop monitoring.
+- Feishu credentials are protected at rest with Windows DPAPI.
+- Existing saved Feishu webhook and signing-secret settings are migrated from earlier app versions where available.
+- State and logs are stored under %APPDATA%\TiboCodexWatch.
 
-## Download the EXE
-Every push to main builds a Windows x64 single-file executable. Open the repository Actions tab, select "Build Windows EXE", open the latest successful run, and download the TiboCodexWatch-Windows-x64 artifact. The artifact contains TiboCodexWatch.exe and SHA256SUMS.txt (30-day retention).
-
-## First launch
+## First launch / upgrade
 1. Run TiboCodexWatch.exe.
-2. Enter an X API Bearer Token with access to read user timelines.
-3. Paste your Feishu webhook. If signature verification is enabled, enter its signing secret.
-4. Keep or change the default times (09:00 and 18:00).
-5. Click Save Settings, then Test Feishu.
+2. No X API token or X login is required.
+3. Check the RSS URL and paste your Feishu webhook. Enter the signing secret only if the Feishu bot requires signature verification.
+4. Click Save Settings, then Test RSS and Test Feishu.
+5. The app performs an initial check to establish a baseline; it does not alert on old posts. New posts are checked every 60 minutes.
 6. Enable Windows logon autostart if desired.
 
-The app must be running for scheduled checks. Windows autostart runs after the current user signs in. Sleep/hibernation pauses checks until the PC wakes.
-
 ## Security
-Do not commit webhook URLs, X tokens, or signing secrets to this public repository. Configure credentials locally in the app. If a webhook has been exposed, regenerate it in Feishu before use.
-
-The app uses X API v2 and respects the access level and rate limits of the supplied X API plan.
+Do not commit webhook URLs or signing secrets to this public repository. Enter them locally in the app. If a webhook has been exposed, regenerate it in Feishu before use.
