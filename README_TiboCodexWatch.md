@@ -49,3 +49,17 @@ The desktop app can also monitor the remaining five-hour and weekly allowance sh
 - The app records the five-hour and weekly remaining percentages locally. A large jump back toward 90–100% is treated as a *suspected* reset and sent to Feishu. This is an inference from the visible quota change, not an official reset event label.
 - If ChatGPT changes the Usage page layout or the session expires, account monitoring may fail until you reconnect in Edge.
 - Microsoft Edge must be installed. Do not share the dedicated browser profile folder; it contains your signed-in browser session.
+
+
+## Tibo reset detection rules (expanded)
+
+The Tibo post classifier preserves the original keyword/context rules and adds deterministic local semantic-pattern recognition. It does not call an external LLM or use X/OpenAI APIs.
+
+New recognition includes:
+- Direct completion phrases: "Reset landed", "reset is live", "usage limits have reset", "weekly quota refreshed", "credits restored".
+- Planned announcements: "reset lands by 8pm PST", "reset should land tonight", "global reset tomorrow", "reset schedule".
+- Banked reset signals: distinguishes a banked reset credit from a completed allowance refresh.
+- Policy changes: detects 3x / increased / permanent allowance announcements as a policy notice, not a reset.
+- Negation and false-positive filtering: "no reset", "we did not reset", "reset has not landed", and unrelated password/router/device resets are ignored.
+
+The Windows build runs 22 classifier regression cases before packaging the EXE. A "Reset landed" post from @thsottiaux is treated as a strong completion signal even when the post does not mention Codex, quota, or usage-limit context. "Banked reset granted" is not treated as a completed weekly/5-hour allowance refresh.
