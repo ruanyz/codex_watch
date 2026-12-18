@@ -31,6 +31,7 @@ import requests
 APP_NAME = "Tibo Codex Watch"
 X_USER = "thsottiaux"
 DEFAULT_RSS = "https://rsshub.app/twitter/user/thsottiaux"
+USAGE_URL = "https://chatgpt.com/settings/usage?tab=overview"
 PUBLIC_RSSHUB_HOSTS = [
     "rsshub.app",
     "rsshub.rssforever.com",
@@ -48,6 +49,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "TiboCodexWatch"
 DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home() / ".config"))) / "TiboCodexWatch"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+USAGE_PROFILE = DATA_DIR / "chatgpt_edge_profile"
 CONFIG = DATA_DIR / "config.json"
 STATE = DATA_DIR / "state.json"
 LOG = DATA_DIR / "tibo_codex_watch.log"
@@ -121,6 +123,7 @@ DEFAULTS = {
     "webhook": "",
     "secret": "",
     "autostart": False,
+    "usage_monitor": True,
 }
 
 
@@ -133,6 +136,7 @@ def load_config():
         cfg["webhook"] = unprotect(saved.get("webhook_enc", saved.get("webhook", "")))
         cfg["secret"] = unprotect(saved.get("secret_enc", saved.get("secret", "")))
         cfg["autostart"] = bool(saved.get("autostart", False))
+        cfg["usage_monitor"] = bool(saved.get("usage_monitor", True))
     return cfg
 
 
@@ -142,6 +146,7 @@ def save_config(cfg):
         "webhook_enc": protect(cfg.get("webhook", "")),
         "secret_enc": protect(cfg.get("secret", "")),
         "autostart": bool(cfg.get("autostart")),
+        "usage_monitor": bool(cfg.get("usage_monitor", True)),
     }
     tmp = CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -435,12 +440,261 @@ def check_rss(cfg):
     )
 
 
+def read_saved_state():
+    if STATE.exists():
+        try:
+            return json.loads(STATE.read_text(encoding="utf-8"))
+        except Exception:
+            logger.exception("读取状态文件失败。")
+    return {}
+
+
+def write_saved_state(state):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(STATE)
+
+
+def _extract_usage_section(text, label_pattern, other_label_patterns):
+    match = re.search(label_pattern, text, re.IGNORECASE)
+    if not match:
+        return None
+    end = len(text)
+    for pattern in other_label_patterns:
+        other = re.search(pattern, text[match.end():], re.IGNORECASE)
+        if other:
+            end = min(end, match.end() + other.start())
+    section = text[match.start():end][:700]
+
+    percent = re.search(
+        r"(?:剩余|remaining)\s*[:：]?\s*(\d{1,3})\s*%|"
+        r"(\d{1,3})\s*%\s*(?:剩余|remaining)",
+        section,
+        re.IGNORECASE,
+    )
+    if not percent:
+        percent = re.search(r"(\d{1,3})\s*%", section)
+    if not percent:
+        return None
+    value = int(percent.group(1) or percent.group(2))
+    if not 0 <= value <= 100:
+        return None
+
+    reset_match = re.search(
+        r"[^\n]{0,80}(?:后重置|后刷新|resets?\s+in|reset\s+in)[^\n]{0,80}",
+        section,
+        re.IGNORECASE,
+    )
+    reset_text = " ".join(reset_match.group(0).split()) if reset_match else ""
+
+    eta_minutes = None
+    if reset_text:
+        days = re.search(r"(\d+)\s*(?:天|days?)", reset_text, re.IGNORECASE)
+        hours = re.search(r"(\d+)\s*(?:小时|hours?|hrs?)", reset_text, re.IGNORECASE)
+        minutes = re.search(r"(\d+)\s*(?:分钟|minutes?|mins?)", reset_text, re.IGNORECASE)
+        eta_minutes = (
+            (int(days.group(1)) * 1440 if days else 0)
+            + (int(hours.group(1)) * 60 if hours else 0)
+            + (int(minutes.group(1)) if minutes else 0)
+        )
+    return {"remaining": value, "reset_text": reset_text, "reset_eta_minutes": eta_minutes}
+
+
+def parse_usage_page(text):
+    five = _extract_usage_section(
+        text,
+        r"(?:5\s*小时(?:限额|额度|上限)?|5[\s-]*hour(?:ly)?\s*(?:limit|allowance|window))",
+        [r"(?:每周(?:限额|额度|上限)?|weekly\s*(?:limit|allowance|window))"],
+    )
+    weekly = _extract_usage_section(
+        text,
+        r"(?:每周(?:限额|额度|上限)?|weekly\s*(?:limit|allowance|window))",
+        [r"(?:5\s*小时(?:限额|额度|上限)?|5[\s-]*hour(?:ly)?\s*(?:limit|allowance|window))"],
+    )
+    if not five and not weekly:
+        return None
+    return {
+        "five_hour_remaining": five["remaining"] if five else None,
+        "five_hour_reset_text": five["reset_text"] if five else "",
+        "five_hour_reset_eta_minutes": five["reset_eta_minutes"] if five else None,
+        "weekly_remaining": weekly["remaining"] if weekly else None,
+        "weekly_reset_text": weekly["reset_text"] if weekly else "",
+        "weekly_reset_eta_minutes": weekly["reset_eta_minutes"] if weekly else None,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def read_chatgpt_usage(interactive=False):
+    """Read visible Settings > Usage text in a dedicated local Edge profile.
+
+    The user signs in directly in Microsoft Edge. This code does not read,
+    export, or transmit browser cookies, passwords, or authentication tokens.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("账户额度监控组件未安装，请重新安装新版程序。") from exc
+
+    USAGE_PROFILE.mkdir(parents=True, exist_ok=True)
+    try:
+        with sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(
+                user_data_dir=str(USAGE_PROFILE),
+                channel="msedge",
+                headless=not interactive,
+                viewport={"width": 1360, "height": 900},
+                args=["--disable-background-timer-throttling"],
+            )
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(USAGE_URL, wait_until="domcontentloaded", timeout=60000)
+
+                if interactive:
+                    page.bring_to_front()
+                    deadline = time.time() + 300
+                    last_navigation = 0
+                    while time.time() < deadline:
+                        try:
+                            body = page.locator("body").inner_text(timeout=10000)
+                        except Exception:
+                            body = ""
+                        parsed = parse_usage_page(body)
+                        if parsed:
+                            return parsed
+                        # After the user completes sign-in, revisit the Usage page.
+                        login_visible = bool(re.search(
+                            r"\b(sign\s*in|log\s*in)\b|登录|继续使用",
+                            body,
+                            re.IGNORECASE,
+                        ))
+                        if not login_visible and time.time() - last_navigation > 8:
+                            try:
+                                page.goto(USAGE_URL, wait_until="domcontentloaded", timeout=45000)
+                            except Exception:
+                                pass
+                            last_navigation = time.time()
+                        page.wait_for_timeout(2500)
+                    raise RuntimeError(
+                        "等待 ChatGPT 登录超时。请在打开的 Edge 窗口完成登录，"
+                        "再点击“连接 ChatGPT 账号”重试。"
+                    )
+
+                page.wait_for_timeout(7000)
+                body = page.locator("body").inner_text(timeout=20000)
+                parsed = parse_usage_page(body)
+                if not parsed:
+                    if re.search(r"\b(sign\s*in|log\s*in)\b|登录", body, re.IGNORECASE):
+                        raise RuntimeError("ChatGPT 登录状态不存在或已失效，请点击“连接 ChatGPT 账号”登录。")
+                    raise RuntimeError(
+                        "没有从 ChatGPT Usage 页面识别到 5 小时/每周额度。"
+                        "页面布局可能已变化，请点击“连接 ChatGPT 账号”重新验证。"
+                    )
+                return parsed
+            finally:
+                context.close()
+    except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError(
+            "无法启动 Microsoft Edge 读取 ChatGPT Usage。"
+            "请确认 Windows 已安装 Edge，且没有其他程序占用本工具的专用浏览器配置。"
+            f"详细信息：{exc}"
+        ) from exc
+
+
+def check_account_usage(cfg, interactive=False):
+    usage = read_chatgpt_usage(interactive=interactive)
+    state = read_saved_state()
+    previous = state.get("account_usage")
+    events = []
+
+    if isinstance(previous, dict):
+        old_week = previous.get("weekly_remaining")
+        new_week = usage.get("weekly_remaining")
+        if (
+            isinstance(old_week, int) and isinstance(new_week, int)
+            and old_week <= 75 and new_week >= 90 and new_week - old_week >= 20
+        ):
+            events.append((
+                "每周额度疑似刷新",
+                f"每周剩余额度从 {old_week}% 上升到 {new_week}%。",
+            ))
+
+        old_five = previous.get("five_hour_remaining")
+        new_five = usage.get("five_hour_remaining")
+        if (
+            isinstance(old_five, int) and isinstance(new_five, int)
+            and old_five <= 65 and new_five >= 90 and new_five - old_five >= 25
+        ):
+            events.append((
+                "5 小时额度刷新",
+                f"5 小时剩余额度从 {old_five}% 上升到 {new_five}%。",
+            ))
+
+    state["account_usage"] = usage
+    history = state.get("account_usage_history", [])
+    history.append(usage)
+    state["account_usage_history"] = history[-240:]
+    write_saved_state(state)
+
+    current_parts = []
+    if usage.get("five_hour_remaining") is not None:
+        current_parts.append(
+            f"5 小时剩余 {usage['five_hour_remaining']}%"
+            + (f"（{usage['five_hour_reset_text']}）" if usage["five_hour_reset_text"] else "")
+        )
+    if usage.get("weekly_remaining") is not None:
+        current_parts.append(
+            f"每周剩余 {usage['weekly_remaining']}%"
+            + (f"（{usage['weekly_reset_text']}）" if usage["weekly_reset_text"] else "")
+        )
+
+    if not isinstance(previous, dict):
+        return "账户额度监控已建立基线：" + "；".join(current_parts) + "。后续将比较额度变化。"
+
+    for title, detail in events:
+        message = (
+            f"🔔 ChatGPT / Codex 账户额度变化\n"
+            f"事件：{title}\n{detail}\n"
+            f"当前额度：{'；'.join(current_parts)}\n"
+            f"检测时间：{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            "说明：这是根据 Settings → Usage 页面可见额度变化作出的推断，"
+            "不代表 OpenAI 官方标记的全局 Reset。"
+        )
+        send_feishu(cfg, message)
+
+    if events:
+        return "；".join(title + "，已推送飞书" for title, _ in events) + "。当前：" + "；".join(current_parts)
+    return "账户额度读取成功：" + "；".join(current_parts) + "；未检测到明显重置。"
+
+
+def run_all_checks(cfg):
+    results = []
+    errors = []
+    try:
+        results.append(check_rss(cfg))
+    except Exception as exc:
+        errors.append("RSS：" + str(exc))
+        logger.exception("RSS check failed")
+    if cfg.get("usage_monitor", True):
+        try:
+            results.append(check_account_usage(cfg, interactive=False))
+        except Exception as exc:
+            errors.append("账户额度：" + str(exc))
+            logger.exception("ChatGPT usage check failed")
+    if errors:
+        if results:
+            return "；".join(results) + "；部分检查失败：" + "；".join(errors)
+        raise RuntimeError("；".join(errors))
+    return "；".join(results)
+
+
 class App:
     def __init__(self, root):
         self.root = root
         root.title(APP_NAME)
-        root.geometry("790x630")
-        root.minsize(700, 570)
+        root.geometry("860x790")
+        root.minsize(760, 700)
         self.cfg = load_config()
         self.events = queue.Queue()
         self.worker = None
@@ -449,6 +703,7 @@ class App:
         self.webhook = tk.StringVar(value=self.cfg["webhook"])
         self.secret = tk.StringVar(value=self.cfg["secret"])
         self.autostart = tk.BooleanVar(value=self.cfg["autostart"])
+        self.usage_monitor = tk.BooleanVar(value=self.cfg.get("usage_monitor", True))
         self.status = tk.StringVar(value="就绪")
         self.next_check_at = datetime.now(timezone.utc) + timedelta(minutes=CHECK_INTERVAL_MINUTES)
         self.build_ui()
@@ -458,7 +713,7 @@ class App:
         root.after(5000, self.scheduler)
         if "--minimized" in sys.argv:
             root.after(300, root.iconify)
-        self.log("程序已启动。使用免费公共 RSS，不调用 X Developer API。")
+        self.log("程序已启动。Tibo 使用免费公共 RSS；账户额度通过本地 Edge 的 ChatGPT Usage 页面读取。")
         self.log("启动后立即检查一次，之后每 60 分钟自动检查。")
 
     def build_ui(self):
@@ -467,7 +722,7 @@ class App:
         ttk.Label(outer, text="Tibo Codex Watch", font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
         ttk.Label(
             outer,
-            text="免费公共 RSS 监控 @thsottiaux；不需要 X 登录、Bearer Token 或 API Credits。",
+            text="Tibo 公共 RSS + ChatGPT/Codex 账户额度监控；不调用 X API。",
         ).pack(anchor="w", pady=(2, 12))
 
         box = ttk.LabelFrame(outer, text="连接配置", padding=12)
@@ -487,6 +742,21 @@ class App:
         ttk.Checkbutton(
             sched, text="随 Windows 用户登录自动启动", variable=self.autostart
         ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        account = ttk.LabelFrame(outer, text="账户额度监控（ChatGPT / Codex）", padding=10)
+        account.pack(fill="x", pady=(0, 10))
+        ttk.Checkbutton(
+            account,
+            text="启用账户额度监控（每小时读取 5 小时和每周剩余额度）",
+            variable=self.usage_monitor,
+        ).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(
+            account,
+            text="首次使用需在 Microsoft Edge 中登录 ChatGPT；程序只读取 Usage 页面可见文字，不读取或上传密码/Cookie。",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 6))
+        ttk.Button(account, text="连接 ChatGPT 账号", command=self.connect_chatgpt).grid(row=2, column=0, sticky="w")
+        ttk.Button(account, text="立即读取额度", command=self.check_usage_now).grid(row=2, column=1, sticky="w", padx=8)
+        ttk.Label(account, text="登录状态保存在本机专用 Edge 配置中。").grid(row=2, column=2, sticky="w")
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(0, 10))
@@ -532,6 +802,7 @@ class App:
             "webhook": webhook,
             "secret": self.secret.get().strip(),
             "autostart": self.autostart.get(),
+            "usage_monitor": self.usage_monitor.get(),
         }
 
     def save(self, quiet=False):
@@ -592,7 +863,7 @@ class App:
             self.root.after(250, self.poll_events)
 
     def startup_check(self):
-        self.start_job("启动检查", lambda: check_rss(self.cfg), require_feed=True)
+        self.start_job("启动检查", lambda: run_all_checks(self.cfg), require_feed=True)
 
     def test_rss(self):
         self.start_job(
@@ -616,14 +887,28 @@ class App:
         )
 
     def check_now(self):
-        self.start_job("手动检查", lambda: check_rss(self.cfg), require_feed=True)
+        self.start_job("手动检查", lambda: run_all_checks(self.cfg), require_feed=True)
+
+    def connect_chatgpt(self):
+        self.start_job(
+            "连接 ChatGPT 账号",
+            lambda: check_account_usage(self.cfg, interactive=True),
+            require_feed=False,
+        )
+
+    def check_usage_now(self):
+        self.start_job(
+            "读取 ChatGPT / Codex 额度",
+            lambda: check_account_usage(self.cfg, interactive=False),
+            require_feed=False,
+        )
 
     def scheduler(self):
         try:
             now = datetime.now(timezone.utc)
             if now >= self.next_check_at:
                 self.next_check_at = now + timedelta(minutes=CHECK_INTERVAL_MINUTES)
-                self.start_job("每小时定时检查", lambda: check_rss(self.cfg), require_feed=True)
+                self.start_job("每小时定时检查", lambda: run_all_checks(self.cfg), require_feed=True)
         except Exception as exc:
             self.events.put(("error", "定时调度异常：" + str(exc)))
         if self.root.winfo_exists():
@@ -631,7 +916,7 @@ class App:
 
     def minimize(self):
         self.root.iconify()
-        self.status.set("已最小化 · 后台每 60 分钟检查")
+        self.status.set("已最小化 · RSS 和账户额度每 60 分钟检查")
 
     def exit(self):
         if messagebox.askyesno(APP_NAME, "确定退出吗？退出后定时检查将停止。"):
