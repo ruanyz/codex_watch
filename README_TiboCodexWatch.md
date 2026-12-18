@@ -10,7 +10,7 @@ Windows desktop monitor for public posts from X account @thsottiaux. This build 
 - Optional Windows logon autostart is supported.
 
 ## Public RSS limitations
-Default feed: https://rsshub.app/twitter/user/thsottiaux
+Default feed: https://rsshub.app/twitter/user/thsottiaux. If the configured RSSHub host returns an HTTP error or invalid feed, the app automatically tries other public RSSHub instances listed in RSSHub's public-instance documentation.
 
 The public, unauthenticated feed only exposes a limited slice of posts visible to logged-out visitors. It commonly contains around five recent original posts, but the exact number and availability are not guaranteed. Replies and reposts may be omitted. If more posts are published than the feed retains between hourly checks, older posts may be missed. RSSHub and X page changes, rate limits, or service outages can also affect availability.
 
@@ -20,7 +20,7 @@ The public, unauthenticated feed only exposes a limited slice of posts visible t
 - Test RSS, test Feishu, and manually check now.
 - Detect Codex reset / banked reset signals and send Feishu alerts.
 - Deduplicate previously seen RSS entry IDs.
-- Retry transient RSS failures up to three times.
+- Automatically fail over across multiple public RSSHub instances when the selected host returns HTTP errors, invalid XML, or network failures.
 - Closing the window minimizes it; use Exit to stop monitoring.
 - Feishu credentials are protected at rest with Windows DPAPI.
 - Existing saved Feishu webhook and signing-secret settings are migrated from earlier app versions where available.
