@@ -1,0 +1,47 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build TiboCodexWatch.exe (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Build EXE
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name TiboCodexWatch --collect-all requests --collect-all certifi --collect-all tzdata tibo_codex_desktop.py
+          if (-not (Test-Path 'dist/TiboCodexWatch.exe')) {
+            throw 'TiboCodexWatch.exe was not generated'
+          }
+          $hash = (Get-FileHash 'dist/TiboCodexWatch.exe' -Algorithm SHA256).Hash
+          "$hash  TiboCodexWatch.exe" | Out-File 'dist/SHA256SUMS.txt' -Encoding ascii
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TiboCodexWatch-Windows-x64
+          path: |
+            dist/TiboCodexWatch.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
