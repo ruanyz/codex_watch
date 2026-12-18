@@ -635,7 +635,6 @@ def check_account_usage(cfg, interactive=False):
     history = state.get("account_usage_history", [])
     history.append(usage)
     state["account_usage_history"] = history[-240:]
-    write_saved_state(state)
 
     current_parts = []
     if usage.get("five_hour_remaining") is not None:
@@ -650,6 +649,7 @@ def check_account_usage(cfg, interactive=False):
         )
 
     if not isinstance(previous, dict):
+        write_saved_state(state)
         return "账户额度监控已建立基线：" + "；".join(current_parts) + "。后续将比较额度变化。"
 
     for title, detail in events:
@@ -662,6 +662,10 @@ def check_account_usage(cfg, interactive=False):
             "不代表 OpenAI 官方标记的全局 Reset。"
         )
         send_feishu(cfg, message)
+
+    # Persist the new sample only after all alerts have been delivered,
+    # so a temporary Feishu failure is retried at the next hourly check.
+    write_saved_state(state)
 
     if events:
         return "；".join(title + "，已推送飞书" for title, _ in events) + "。当前：" + "；".join(current_parts)
