@@ -36,3 +36,16 @@ The public, unauthenticated feed only exposes a limited slice of posts visible t
 
 ## Security
 Do not commit webhook URLs or signing secrets to this public repository. Enter them locally in the app. If a webhook has been exposed, regenerate it in Feishu before use.
+
+
+## Optional personal ChatGPT / Codex allowance monitoring
+
+The desktop app can also monitor the remaining five-hour and weekly allowance shown on the signed-in ChatGPT Settings > Usage page.
+
+- This feature uses a dedicated local Microsoft Edge profile under %APPDATA%\\TiboCodexWatch\\chatgpt_edge_profile.
+- Click **Connect ChatGPT account** once. Edge opens the official ChatGPT Usage page; sign in directly in Edge. The app does not collect passwords or read/export browser cookies.
+- The app reads only visible page text through browser automation. It does not call private OpenAI account endpoints or the OpenAI API.
+- After the first successful read, hourly checks run headlessly using the saved local Edge profile.
+- The app records the five-hour and weekly remaining percentages locally. A large jump back toward 90–100% is treated as a *suspected* reset and sent to Feishu. This is an inference from the visible quota change, not an official reset event label.
+- If ChatGPT changes the Usage page layout or the session expires, account monitoring may fail until you reconnect in Edge.
+- Microsoft Edge must be installed. Do not share the dedicated browser profile folder; it contains your signed-in browser session.
