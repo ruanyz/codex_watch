@@ -330,16 +330,106 @@ def fetch_rss(cfg):
 
 
 def classify(text: str):
-    t = text.lower()
+    """Classify Tibo posts with legacy keyword rules plus local context semantics.
+
+    This is deterministic local rule-based analysis, not an LLM call. The
+    source account is @thsottiaux, so an unqualified "Reset landed" is treated
+    as a strong reset-completion signal.
+    """
+    t = (text or "").casefold().replace("’", "'").replace("‘", "'")
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return None
+
+    # Reject explicit denials before looking for positive reset signals.
+    denial_patterns = (
+        r"\b(?:no|not|never)\s+(?:(?:global|weekly|usage|quota|codex)\s+)?reset\b",
+        r"\b(?:did(?: not|n't)|has(?: not|n't)|have(?: not|n't)|was not|were not|will not|won't)\s+(?:a\s+|the\s+)?(?:(?:global|weekly|usage|quota|codex)\s+)?reset\b",
+        r"\breset\s+(?:(?:has|have|is|was)\s+)?not\s+(?:landed|happened|occurred|gone through|been applied|been completed)\b",
+        r"\breset\s+(?:isn't|is not|hasn't|has not)\s+(?:happening|live|available|complete|completed)\b",
+        r"\bnot\s+a\s+(?:(?:global|weekly|usage|quota)\s+)?reset\b",
+    )
+    if any(re.search(pattern, t) for pattern in denial_patterns):
+        return None
+
+    # Avoid unrelated device/password/database reset chatter.
+    if re.search(
+        r"\breset(?:ting)?\b.{0,45}\b(password|router|device|machine|factory|database|settings|phone|pc)\b|"
+        r"\b(password|router|device|machine|factory|database|settings|phone|pc)\b.{0,45}\breset(?:ting)?\b",
+        t,
+    ):
+        return None
+
     banked = "banked" in t
-    has_reset = bool(re.search(r"\b(reset|resets|resetting)\b", t))
+    has_reset = bool(re.search(r"\b(reset|resets|resetting|resetting)\b", t))
+
+    # Semantic completion signals: the reset actually landed or the relevant
+    # Codex/usage allowance was refreshed, restored, replenished or refilled.
+    completed_patterns = (
+        r"\breset(?:s)?\s+(?:(?:has|have|is|was)\s+)?(?:landed|completed|complete|done|live|applied)\b",
+        r"\b(?:the\s+)?reset\s+(?:is now|has now|went)\s+(?:live|through|into effect)\b",
+        r"\b(?:codex|weekly|usage|quota)\s+(?:usage\s+)?(?:limits?|allowance|credits?)\s+(?:(?:have|has|were|was)\s+)?(?:been\s+)?(?:reset|refreshed|restored|replenished|refilled)\b",
+        r"\b(?:usage|quota|weekly allowance|codex credits?)\s+(?:(?:have|has|were|was|are|is)\s+)?(?:been\s+)?(?:refreshed|restored|replenished|refilled)\b",
+        r"\b(?:credits?|allowance)\s+(?:are|is|have|has|were|was)\s+(?:back|restored|replenished)\b",
+        r"\b(?:reset|refresh)\s+(?:has\s+)?(?:landed|completed|finished)\b",
+    )
+    if any(re.search(pattern, t) for pattern in completed_patterns):
+        return "已确认完成"
+
+    # A banked reset is a stored/available reset credit, not proof that the
+    # user's current five-hour or weekly allowance has been refreshed.
+    if banked:
+        if re.search(r"\b(used|redeemed|claimed|applied|activated)\b", t):
+            return "Banked Reset 已使用（账户刷新待核实）"
+        return "Banked 重置信号（待确认完成）"
+
+    # Future timing and schedule announcements.
+    planned_patterns = (
+        r"\bwill\s+reset\b",
+        r"\breset\s+(?:lands?|will land|should land|is scheduled|scheduled|expected|coming|tomorrow|tonight|by|at|in)\b",
+        r"\b(?:global|weekly|codex|usage|quota)\s+reset\b.{0,70}\b(?:tomorrow|tonight|at|by|scheduled|expected|coming|will|lands?)\b",
+        r"\breset\b.{0,55}\b(?:tomorrow|tonight|by\s+\d|at\s+\d|pst|utc|est|edt|pt)\b",
+        r"\b(?:reset window|reset schedule|reset day)\b",
+        r"\bshould\s+land\b.{0,40}\b(?:reset|usage|quota|limit)\b",
+    )
+    if any(re.search(pattern, t) for pattern in planned_patterns):
+        return "计划/时间公告"
+
+    # Policy/allowance changes are useful to report but must not be mistaken
+    # for a reset event (e.g. permanent 3x weekly usage).
+    has_multiplier = bool(re.search(
+        r"\b(?:3\s*x|3x|three[- ]times|tripled|doubled|increased?|raised|higher|permanent)\b",
+        t,
+    ))
+    has_allowance_context = bool(re.search(
+        r"\b(?:usage|weekly limit|weekly allowance|quota|allowance|codex|5h|5-hour|five-hour)\b",
+        t,
+    ))
+    if has_multiplier and has_allowance_context:
+        return "额度政策变化（非 Reset）"
+
+    # New semantic synonyms for reset/refresh announcements.
+    semantic_context = bool(re.search(
+        r"\b(?:usage reset|quota reset|weekly reset|limit refresh|usage refreshed|"
+        r"credits restored|allowance replenished|weekly allowance refresh|"
+        r"usage limits? refreshed|weekly limit refreshed)\b",
+        t,
+    ))
+    if semantic_context:
+        if re.search(r"\b(?:refreshed|restored|replenished|refilled)\b", t):
+            return "已确认完成"
+        if re.search(r"\b(?:tomorrow|tonight|will|by\s+\d|at\s+\d|scheduled|coming|expected)\b", t):
+            return "计划/时间公告"
+        return "相关信号（待确认）"
+
+    # Preserve the original keyword/context logic as a fallback so existing
+    # detections are not lost while the semantic rules expand coverage.
     context = any(word in t for word in (
         "codex", "usage limit", "usage limits", "quota", "banked", "reset day"
     ))
-    if re.search(r"\breset(?:ting)?\b.{0,40}\b(password|router|device|machine|factory|database|settings)\b", t):
-        return None
     if not banked and not (has_reset and context):
         return None
+
     if re.search(
         r"\breset\s+(?:is|has been|was)\s+(?:done|completed|complete)\b|"
         r"\b(?:usage limits?|quotas?)\s+(?:have|has) been reset\b|"
@@ -356,6 +446,41 @@ def classify(text: str):
     if banked:
         return "Banked 重置信号（待确认完成）"
     return "相关信号（待确认）"
+
+
+def run_classifier_self_tests():
+    cases = [
+        ("Happy GPT-6.3 Astra day. Reset landed.", "已确认完成"),
+        ("Reset landed.", "已确认完成"),
+        ("Codex usage limits have reset.", "已确认完成"),
+        ("Weekly quota refreshed.", "已确认完成"),
+        ("Codex credits restored.", "已确认完成"),
+        ("Reset lands by 8pm PST.", "计划/时间公告"),
+        ("Global reset tomorrow.", "计划/时间公告"),
+        ("Reset should land tonight.", "计划/时间公告"),
+        ("Codex reset schedule coming tomorrow.", "计划/时间公告"),
+        ("Banked reset granted.", "Banked 重置信号（待确认完成）"),
+        ("A banked reset is available.", "Banked 重置信号（待确认完成）"),
+        ("Banked reset used.", "Banked Reset 已使用（账户刷新待核实）"),
+        ("The 3X applies to the weekly limit and is permanent.", "额度政策变化（非 Reset）"),
+        ("3X usage for GPT-6.3 Astra means resets hit 3X harder.", "额度政策变化（非 Reset）"),
+        ("Codex weekly reset.", "相关信号（待确认）"),
+        ("We did not reset the weekly limit.", None),
+        ("No global reset today.", None),
+        ("The reset has not landed yet.", None),
+        ("Your password reset is complete.", None),
+        ("The router reset is complete.", None),
+        ("A normal device reset was required.", None),
+        ("No, we did not.", None),
+    ]
+    failures = []
+    for post, expected in cases:
+        actual = classify(post)
+        if actual != expected:
+            failures.append(f"{post!r}: expected {expected!r}, got {actual!r}")
+    if failures:
+        raise AssertionError("Classifier self-tests failed:\n" + "\n".join(failures))
+    return len(cases)
 
 
 def send_feishu(cfg, message: str):
@@ -942,6 +1067,10 @@ class App:
 
 
 def main():
+    if "--self-test-classifier" in sys.argv:
+        count = run_classifier_self_tests()
+        print(f"Classifier self-tests passed: {count} cases")
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()
