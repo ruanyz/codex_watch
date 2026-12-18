@@ -708,6 +708,7 @@ class App:
         self.secret = tk.StringVar(value=self.cfg["secret"])
         self.autostart = tk.BooleanVar(value=self.cfg["autostart"])
         self.usage_monitor = tk.BooleanVar(value=self.cfg.get("usage_monitor", True))
+        self.usage_status = tk.StringVar(value="尚未读取；首次使用请连接 ChatGPT 账号")
         self.status = tk.StringVar(value="就绪")
         self.next_check_at = datetime.now(timezone.utc) + timedelta(minutes=CHECK_INTERVAL_MINUTES)
         self.build_ui()
@@ -761,6 +762,8 @@ class App:
         ttk.Button(account, text="连接 ChatGPT 账号", command=self.connect_chatgpt).grid(row=2, column=0, sticky="w")
         ttk.Button(account, text="立即读取额度", command=self.check_usage_now).grid(row=2, column=1, sticky="w", padx=8)
         ttk.Label(account, text="登录状态保存在本机专用 Edge 配置中。").grid(row=2, column=2, sticky="w")
+        ttk.Label(account, text="当前额度：").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(account, textvariable=self.usage_status).grid(row=3, column=1, columnspan=2, sticky="w", pady=(6, 0))
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(0, 10))
@@ -845,6 +848,15 @@ class App:
             self.events.put(("status", "正在执行：" + label))
             result = fn()
             self.events.put(("log", label + "：" + str(result)))
+            if self.cfg.get("usage_monitor", True):
+                saved_usage = read_saved_state().get("account_usage", {})
+                if saved_usage:
+                    parts = []
+                    if saved_usage.get("five_hour_remaining") is not None:
+                        parts.append(f"5 小时 {saved_usage['five_hour_remaining']}%")
+                    if saved_usage.get("weekly_remaining") is not None:
+                        parts.append(f"每周 {saved_usage['weekly_remaining']}%")
+                    self.events.put(("usage", "；".join(parts) if parts else "尚未读取到额度"))
             self.events.put(("status", "运行中 · 每 60 分钟自动检查"))
         except Exception as exc:
             logger.exception("%s failed", label)
@@ -859,6 +871,8 @@ class App:
                 self.log(msg)
                 if kind == "status":
                     self.status.set(msg)
+                elif kind == "usage":
+                    self.usage_status.set(msg)
                 elif kind == "error":
                     self.status.set("执行失败，请查看日志")
         except queue.Empty:
